@@ -72,6 +72,10 @@ jobs:
     # Runs only if every test passed. If a test fails this job is skipped, so
     # the deployment already running in the cluster is left untouched.
     needs: test
+    # The target is a kind cluster on the developer's machine, which GitHub's
+    # runners cannot reach. `act` sets the actor to nektos/act, so this job
+    # runs locally and is skipped on github.com (where only `test` runs).
+    if: ${{ github.actor == 'nektos/act' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
