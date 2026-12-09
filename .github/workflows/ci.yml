@@ -1,0 +1,119 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  KIND_CLUSTER: agent-relay
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: relay
+          POSTGRES_PASSWORD: relay
+          POSTGRES_DB: relay
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U relay -d relay"
+          --health-interval 3s --health-timeout 3s --health-retries 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v5
+
+      - name: Install dependencies
+        run: uv sync --frozen
+
+      - name: Wait for PostgreSQL and create the scratch test database
+        run: |
+          uv run python - <<'PY'
+          import os, time, psycopg
+          dsn = f"host=localhost user=relay password=relay dbname=relay"
+          for _ in range(60):
+              try:
+                  conn = psycopg.connect(dsn, autocommit=True)
+                  break
+              except psycopg.OperationalError:
+                  time.sleep(1)
+          else:
+              raise SystemExit("PostgreSQL never became ready")
+          conn.execute("DROP DATABASE IF EXISTS relay_test")
+          conn.execute("CREATE DATABASE relay_test OWNER relay")
+          print("postgres ready, relay_test created")
+          PY
+
+      - name: Starter tests (PostgreSQL)
+        env:
+          RELAY_DATABASE_URL: postgresql+psycopg://relay:relay@localhost:5432/relay_test
+        run: uv run python -m pytest test_agent_relay.py -v
+
+      - name: API integration test (real API + PostgreSQL)
+        env:
+          RELAY_DATABASE_URL: postgresql+psycopg://relay:relay@localhost:5432/relay
+        run: |
+          uv run uvicorn main:app --port 8000 > api.log 2>&1 &
+          API_PID=$!
+          trap 'kill $API_PID' EXIT
+          for i in $(seq 1 30); do
+            curl -fs http://127.0.0.1:8000/ready && break
+            sleep 1
+          done
+          RELAY_BASE_URL=http://127.0.0.1:8000 uv run python -m pytest test_integration.py -v || { cat api.log; exit 1; }
+
+  deploy:
+    # Runs only if every test passed. If a test fails this job is skipped, so
+    # the deployment already running in the cluster is left untouched.
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install docker CLI, kubectl and kind
+        run: |
+          set -e
+          if ! command -v docker >/dev/null; then
+            curl -fsSL https://download.docker.com/linux/static/stable/x86_64/docker-27.3.1.tgz | tar xz --strip-components=1 -C /usr/local/bin docker/docker
+          fi
+          curl -fsSLo /usr/local/bin/kubectl "https://dl.k8s.io/release/v1.36.1/bin/linux/amd64/kubectl"
+          curl -fsSLo /usr/local/bin/kind "https://kind.sigs.k8s.io/dl/v0.33.0/kind-linux-amd64"
+          chmod +x /usr/local/bin/kubectl /usr/local/bin/kind
+          docker version --format 'docker server {{.Server.Version}}'
+
+      - name: Point kubectl at the kind cluster
+        run: |
+          mkdir -p ~/.kube
+          # --internal gives the API server's address on the Docker network
+          # `kind`; use the node's IP there so no Docker DNS is needed.
+          NODE_IP=$(docker inspect -f '{{(index .NetworkSettings.Networks "kind").IPAddress}}' "$KIND_CLUSTER-control-plane")
+          kind get kubeconfig --internal --name "$KIND_CLUSTER" \
+            | sed "s#https://$KIND_CLUSTER-control-plane:6443#https://$NODE_IP:6443#" > ~/.kube/config
+          kubectl get nodes
+
+      - name: Build image with a unique tag
+        run: |
+          TAG="$(git rev-parse --short HEAD 2>/dev/null || echo nogit)-$(date +%Y%m%d%H%M%S)"
+          echo "TAG=$TAG" >> "$GITHUB_ENV"
+          docker build -t "agent-relay:$TAG" .
+
+      - name: Load image into kind
+        run: kind load docker-image "agent-relay:$TAG" --name "$KIND_CLUSTER"
+
+      - name: Deploy and wait for the rollout
+        run: |
+          kubectl set image deployment/agent-relay "agent-relay=agent-relay:$TAG"
+          kubectl rollout status deployment/agent-relay --timeout=180s \
+            || { kubectl rollout undo deployment/agent-relay; exit 1; }
+          kubectl get pods -l app=agent-relay -o wide
+
+      - name: Verify the deployed dashboard
+        run: |
+          kubectl exec deploy/agent-relay -- python -c \
+            "import urllib.request,re;h=urllib.request.urlopen('http://127.0.0.1:8000/').read().decode();print(re.search(r'<h1>.*?</h1>',h).group(0))"

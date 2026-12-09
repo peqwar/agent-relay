@@ -1,20 +1,39 @@
-# Agent Relay (SQLite starter)
+# Agent Relay
 
 Agent Relay is a small FastAPI service for registering agents, delivering one
-task at a time, and recording results. The local starter is self-contained:
-SQLite persists the queue and attempts, while workers execute tasks on their own
-machines. The included worker deterministically returns `input.upper()`.
+task at a time, and recording results. PostgreSQL persists the queue and
+attempts, while workers execute tasks on their own machines. The included
+worker deterministically returns `input.upper()`.
 
 ## Run it
 
+With Docker Compose (API on <http://127.0.0.1:8000/>, PostgreSQL service `postgres`):
+
 ```bash
+docker compose up --build
+```
+
+Or run the API locally against that database:
+
+```bash
+docker compose up -d postgres
 uv sync
 uv run uvicorn main:app --reload
 ```
 
-Open <http://127.0.0.1:8000/> for the token-based local dashboard. The default
-database is `./agent-relay.db`; set `RELAY_DATABASE_URL` to use another SQLite
-file. `GET /health` is a liveness check and `GET /ready` verifies database
+The connection string comes from `RELAY_DATABASE_URL` (or `DATABASE_URL`); the
+default is `postgresql+psycopg://relay:relay@localhost:5432/relay`. Inside
+Compose the host is `postgres`, the service name. Tests use a separate
+`relay_test` database (created on first start of the volume; for an existing
+volume run `docker compose exec postgres createdb -U relay -O relay relay_test`).
+
+```bash
+uv run python -m pytest                     # protocol tests (relay_test DB)
+uv run python -m pytest test_integration.py # HTTP flow against a running API
+```
+
+Open <http://127.0.0.1:8000/> for the token-based local dashboard.
+`GET /health` is a liveness check and `GET /ready` verifies database
 connectivity and schema (it queries the real tables, so a wiped volume
 reports not-ready instead of passing with zero tables).
 
